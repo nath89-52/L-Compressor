@@ -1,129 +1,121 @@
 # ============================================================================
-# L COMPRESSOR - Application de compression d'images et vidéos
+# L COMPRESSOR - Application de compression d'images et vidéos (Windows/Linux)
 # ============================================================================
-# Dépendances requises:
-#   - customtkinter (interface graphique moderne)
-#   - tkinterdnd2 (glisser-déposer des fichiers) 
-#   - python-vlc (lecture vidéo dans l'interface)
-#   - Pillow (PIL) pour le traitement d'images
-#   - ffmpeg.exe pour le traitement vidéo
-#   - Les modules optionnels sont utilisés si disponibles, sinon des messages d'installation sont affichés.
-#   - 
+# Dépendances Python : voir requirements.txt
+#   customtkinter, Pillow, tkinterdnd2 (glisser-déposer), python-vlc (aperçu vidéo)
+# Dépendances système :
+#   - ffmpeg (Windows : ffmpeg.exe embarqué ; Linux : paquet système)
+#   - VLC (Linux : paquet système ; Windows : DLL dans vlc/ pour l'exécutable)
+# Les modules optionnels sont utilisés si disponibles, sinon la fonctionnalité
+# correspondante est désactivée.
 # ============================================================================
 
 import os
 import subprocess
+import tempfile
 import threading
+import time
 import sys
 import re
+import platform
+
 import customtkinter as ctk
 from tkinter import filedialog, messagebox
 from PIL import Image, ImageTk
 
-import json
-
-if getattr(sys, 'frozen', False):
-    base_config = os.path.dirname(sys.executable)
-else:
-    base_config = os.path.dirname(__file__)
-
-CONFIG_PATH = os.path.join(base_config, "config.json")
-
-def charger_volume():
-    """Charge le volume depuis le fichier config."""
-    try:
-        with open(CONFIG_PATH, "r") as f:
-            data = json.load(f)
-            return data.get("volume", 20)  # 20% par défaut
-    except:
-        return 20
-
-def sauvegarder_volume(volume):
-    """Sauvegarde le volume dans le fichier config."""
-    try:
-        with open(CONFIG_PATH, "w") as f:
-            json.dump({"volume": volume}, f)
-    except:
-        pass
+from core import (
+    chemin_ressource,
+    choix_fps,
+    chemins_presse_papiers,
+    commande_dialogue_natif,
+    chemins_depuis_drop,
+    charger_volume,
+    est_compile,
+    est_ligne_progression,
+    estimer_progression,
+    extraire_duree,
+    extraire_fps,
+    formater_temps,
+    lire_temps_progression,
+    qualite_vers_crf,
+    sauvegarder_volume,
+    trouver_ffmpeg,
+)
 
 # ----------------------------------------------------------------------------
 # IMPORTS OPTIONNELS
 # ----------------------------------------------------------------------------
-# On tente d'importer les modules optionnels. Si absent, on désactive
-# les fonctionnalités correspondantes et on affiche un message d'installation.
 
 try:
-    # tkinterdnd2 permet le glisser-déposer de fichiers dans la fenêtre
     from tkinterdnd2 import DND_FILES, TkinterDnD
     TKINTERDND2_DISPONIBLE = True
 except ImportError:
     TKINTERDND2_DISPONIBLE = False
     print("tkinterdnd2 non installé. Installation recommandée: pip install tkinterdnd2")
 
-if getattr(sys, 'frozen', False):
-    vlc_path = os.path.join(sys._MEIPASS, 'vlc')
+# Windows (exécutable PyInstaller) : VLC est embarqué dans le dossier vlc/
+if platform.system() == "Windows" and est_compile():
+    vlc_path = str(chemin_ressource("vlc"))
     os.environ['PYTHON_VLC_MODULE_PATH'] = vlc_path
     os.environ['PYTHON_VLC_LIB_PATH'] = os.path.join(vlc_path, 'libvlc.dll')
 
 try:
     import vlc
     VLC_DISPONIBLE = True
-except ImportError:
+except (ImportError, OSError):
+    # OSError : python-vlc est installé mais libvlc est introuvable
     VLC_DISPONIBLE = False
 
 # ============================================================================
 # CONFIGURATION ET CONSTANTES
 # ============================================================================
-# Définition des couleurs et chemins utilisés dans toute l'application.
 
-# Couleurs du thème sombre (pour assurer un affichage cohérent)
-COULEUR_BG = "#1A1A1B"        # Fond principal (gris très foncé)
-COULEUR_CADRE = "#2B2B2B"     # Cadres et zones (gris anthracite)
-COULEUR_TEXTE = "#FFFFFF"     # Texte principal (blanc)
-COULEUR_TEXTE_GRIS = "#AAAAAA" # Texte secondaire (gris clair)
+COULEUR_BG = "#1A1A1B"
+COULEUR_CADRE = "#2B2B2B"
+COULEUR_TEXTE = "#FFFFFF"
+COULEUR_TEXTE_GRIS = "#AAAAAA"
 
-# Chemins des fichiers - adaptation selon mode développement/compilé
-if getattr(sys, 'frozen', False):
-    # Si l'application est compilée avec PyInstaller
-    base_path = sys._MEIPASS
-else:
-    # En mode développement (script Python directement)
-    base_path = os.path.dirname(__file__)
+FFMPEG_PATH = trouver_ffmpeg() or "ffmpeg"   # "ffmpeg" -> erreur claire si absent
+FFMPEG_DISPONIBLE = trouver_ffmpeg() is not None
 
-ffmpeg_path = os.path.join(base_path, "ffmpeg.exe")  # Chemin vers ffmpeg.exe (inclus dans le projet, mais ignoré par Kilo)
+# LC_DEBUG=1 python src/main.py  -> affiche les logs VLC et les événements de drag & drop
+DEBUG = bool(os.environ.get("LC_DEBUG"))
 
-# Extensions de fichiers supportées par l'application
+# Options VLC. Sous Linux : pas de décodage matériel (écran noir fréquent avec
+# NVIDIA / Wayland) et pas d'Xlib (plus stable quand VLC est intégré dans Tk).
+ARGS_VLC = [] if sys.platform == "win32" else ["--avcodec-hw=none", "--no-xlib"]
+if DEBUG:
+    ARGS_VLC.append("--verbose=2")
+
+# Évite l'ouverture d'une console noire sous Windows
+CREATION_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+
 EXTENSIONS_IMAGE = ('.jpg', '.jpeg', '.png', '.webp')
 EXTENSIONS_VIDEO = ('.mp4', '.mkv', '.mov', '.avi')
 
 # ============================================================================
 # GESTION DES TÂCHES EN ARRIÈRE-PLAN
 # ============================================================================
-# Utilisation de threads pour éviter de geler l'interface utilisateur
-# lors des opérations longues (compression, extraction de métadonnées).
 
 def executer_en_arriere_plan(fonction):
-    """
-    Exécute une fonction qui n'affecte pas l'interface utilisateur.
-    Cela permet de lancer la compression sans geler la fenêtre.
-    """
+    """Exécute une fonction dans un thread séparé pour ne pas geler l'UI."""
     thread = threading.Thread(target=fonction)
-    thread.daemon = True  # Le thread se termine quand le programme principal se termine
+    thread.daemon = True
     thread.start()
 
 # ============================================================================
 # VARIABLES GLOBALES
 # ============================================================================
-# Stockent l'état actuel de l'application (fichier sélectionné, type).
 
-fichier_selectionne = None   # Chemin du fichier à compresser
-type_fichier = None          # "image" ou "video"
+fichier_selectionne = None
+type_fichier = None
+fps_source = None   # FPS de la vidéo sélectionnée (None = inconnu / image)
+duree_source = None # durée de la vidéo sélectionnée en secondes (None = inconnue / image)
+_processus_ffmpeg = None   # processus ffmpeg en cours (pour le fermer avec la fenêtre)
 
 # ============================================================================
 # TRAITEMENT DES FICHIERS
 # ============================================================================
-# Détection du type de fichier, sélection, prévisualisation, affichage
-# des informations et des options de compression.
 
 def traiter_fichier(fichier):
     """
@@ -133,16 +125,16 @@ def traiter_fichier(fichier):
     - Montre les informations du fichier
     - Affiche les options de compression
     """
-    global fichier_selectionne, type_fichier
+    global fichier_selectionne, type_fichier, fps_source, duree_source
     
-    # Vérification que le fichier existe
     if not fichier or not os.path.exists(fichier):
         return
     
     fichier_selectionne = fichier
+    fps_source = None
+    duree_source = None
     ext = os.path.splitext(fichier)[1].lower()
 
-    # Traitement selon le type de fichier
     if ext in EXTENSIONS_IMAGE:
         type_fichier = "image"
         afficher_preview_image(fichier)
@@ -157,41 +149,92 @@ def traiter_fichier(fichier):
         messagebox.showwarning("Format non supporté", "Veuillez sélectionner une image ou une vidéo.")
         return
 
-    # Active le bouton de compression une fois le fichier chargé
+    # On vérifie si le bouton est déjà affiché avant de le pack() à nouveau
     btn_compresser.configure(state="normal")
-    btn_compresser.pack(fill="x", pady=(8, 0))
+    if not btn_compresser.winfo_ismapped():
+        btn_compresser.pack(fill="x", pady=(8, 0))
     label_drop.pack_forget()
 
-def selectionner_fichier():
-    """Ouvre une boîte de dialogue pour sélectionner un fichier."""
+GROUPES_FICHIERS = [
+    ("Tous les médias", ["*.jpg", "*.jpeg", "*.png", "*.webp", "*.mp4", "*.mkv", "*.mov", "*.avi"]),
+    ("Images", ["*.jpg", "*.jpeg", "*.png", "*.webp"]),
+    ("Vidéos", ["*.mp4", "*.mkv", "*.mov", "*.avi"]),
+]
+_dialogue_en_cours = False
+
+def _selection_tk():
+    """Ancien dialogue Tk (Windows, ou Linux sans zenity/kdialog)."""
     fichier = filedialog.askopenfilename(filetypes=[
-        ("Tous les médias", "*.jpg *.jpeg *.png *.webp *.mp4 *.mkv *.mov *.avi"),
-        ("Images", "*.jpg *.jpeg *.png *.webp"),
-        ("Vidéos", "*.mp4 *.mkv *.mov *.avi"),
+        (nom, " ".join(motifs)) for nom, motifs in GROUPES_FICHIERS
     ])
     if fichier:
         traiter_fichier(fichier)
 
+def selectionner_fichier():
+    """Ouvre le sélecteur de fichier : dialogue du système sous Linux, Tk sinon."""
+    global _dialogue_en_cours
+    if _dialogue_en_cours:
+        return
+    cmd = None if sys.platform == "win32" else commande_dialogue_natif(
+        "Choisir un fichier", GROUPES_FICHIERS)
+    if cmd is None:
+        _selection_tk()
+        return
+    try:
+        # GTK_USE_PORTAL : utilise le sélecteur de fichiers du bureau (xdg-desktop-portal)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, env={**os.environ, "GTK_USE_PORTAL": "1"})
+    except OSError:
+        _selection_tk()
+        return
+    _dialogue_en_cours = True
+
+    def attendre():
+        global _dialogue_en_cours
+        if proc.poll() is None:
+            fenetre.after(100, attendre)   # l'interface reste réactive pendant le dialogue
+            return
+        _dialogue_en_cours = False
+        chemin = proc.stdout.read().strip()
+        if proc.returncode == 0 and chemin:
+            traiter_fichier(chemin)
+        elif proc.returncode not in (0, 1):   # 1 = annulé ; autre = échec de l'outil
+            _selection_tk()
+
+    attendre()
+
+def coller_fichier(event=None):
+    """Ctrl+V : ouvre le fichier copié dans le gestionnaire de fichiers."""
+    for chemin in chemins_presse_papiers():
+        if os.path.isfile(chemin):
+            traiter_fichier(chemin)
+            return
+
 def on_drop(event):
-    """Gère le glisser-déposer de fichiers depuis l'explorateur."""
-    fichier = event.data
-    fichier = fichier.strip('{}')
-    traiter_fichier(fichier)
+    """Gère le glisser-déposer de fichiers depuis le gestionnaire de fichiers."""
+    if DEBUG:
+        print("[drop] données reçues :", repr(event.data))
+    chemins = chemins_depuis_drop(event.data, fenetre.tk.splitlist)
+    for chemin in chemins:
+        if os.path.isfile(chemin):
+            traiter_fichier(chemin)
+            return
+    messagebox.showwarning("Glisser-déposer",
+                           "Aucun fichier valide reçu. Utilisez le bouton de sélection.")
 
 # ============================================================================
 # PRÉVISUALISATION
 # ============================================================================
-# Affichage d'une miniature ou lecteur vidéo dans la zone de prévisualisation.
 
 def afficher_preview_image(fichier):
     """Affiche l'image sélectionnée dans la zone de prévisualisation."""
     vider_preview()
     try:
         img = Image.open(fichier)
-        img.thumbnail((460, 260))  # Redimensionne pour tenir dans la zone
+        img.thumbnail((460, 260))
         photo = ImageTk.PhotoImage(img)
         lbl = ctk.CTkLabel(frame_preview, image=photo, text="")
-        lbl.image = photo  # Garde une référence pour éviter que l'image soit supprimée
+        lbl.image = photo
         lbl.pack(expand=True)
     except Exception as e:
         ctk.CTkLabel(frame_preview, text=f"Impossible d'afficher l'image\n{e}",
@@ -203,7 +246,7 @@ def afficher_preview_video(fichier):
 
     if VLC_DISPONIBLE:
         try:
-            instance = vlc.Instance()
+            instance = vlc.Instance(*ARGS_VLC)
             player = instance.media_player_new()
 
             video_frame = ctk.CTkFrame(frame_preview, fg_color="black")
@@ -220,15 +263,32 @@ def afficher_preview_video(fichier):
             media = instance.media_new(fichier)
             player.set_media(media)
 
-            # Barre de contrôle
             controls = ctk.CTkFrame(frame_preview)
             controls.pack(fill="x", pady=4)
 
-            ctk.CTkButton(controls, text="▶ Play", command=player.play).pack(side="left", padx=5)
+            lbl_etat = ctk.CTkLabel(frame_preview, text="", text_color="gray", font=("Arial", 10))
+            lbl_etat.pack()
+
+            def verifier_lecture():
+                """Signale un échec de lecture au lieu d'afficher un cadre noir muet."""
+                etat = player.get_state()
+                if DEBUG:
+                    print("[vlc] état :", etat, "| taille vidéo :", player.video_get_size(0))
+                if etat == vlc.State.Error:
+                    lbl_etat.configure(text="⚠ VLC n'a pas pu lire cette vidéo (lancez avec LC_DEBUG=1)")
+                elif etat in (vlc.State.Playing, vlc.State.Paused) and player.video_get_size(0) == (0, 0):
+                    lbl_etat.configure(text="⚠ Audio OK mais aucune image : sortie vidéo VLC indisponible")
+                else:
+                    lbl_etat.configure(text="")
+
+            def jouer():
+                player.play()
+                fenetre.after(2500, verifier_lecture)
+
+            ctk.CTkButton(controls, text="▶ Play", command=jouer).pack(side="left", padx=5)
             ctk.CTkButton(controls, text="⏸ Pause", command=player.pause).pack(side="left", padx=5)
             ctk.CTkButton(controls, text="⏹ Stop", command=player.stop).pack(side="left", padx=5)
 
-            # Volume
             volume_frame = ctk.CTkFrame(frame_preview)
             volume_frame.pack(fill="x", padx=10, pady=(0, 5))
 
@@ -237,14 +297,13 @@ def afficher_preview_video(fichier):
             slider_volume = ctk.CTkSlider(volume_frame, from_=0, to=100)
             slider_volume.pack(side="left", fill="x", expand=True, padx=5)
 
-            # ✅ label_volume créé AVANT d'être utilisé dans changer_volume
             label_volume = ctk.CTkLabel(volume_frame, text="")
             label_volume.pack(side="right", padx=5)
 
             volume_defaut = charger_volume()
             player.audio_set_volume(volume_defaut)
             slider_volume.set(volume_defaut)
-            label_volume.configure(text=f"{volume_defaut}%")  # ✅ Maintenant défini
+            label_volume.configure(text=f"{volume_defaut}%")
 
             def changer_volume(val):
                 volume = int(val)
@@ -268,13 +327,12 @@ def afficher_preview_video(fichier):
 def afficher_miniature_video(fichier):
     """Extrait une miniature de la vidéo avec ffmpeg."""
     try:
-        miniature_path = os.path.join(base_path, "_miniature_temp.jpg")
+        miniature_path = os.path.join(tempfile.gettempdir(), "_lcompressor_miniature.jpg")
         commande = [
-            ffmpeg_path, '-y', '-i', fichier,
+            FFMPEG_PATH, '-y', '-i', fichier,
             '-vframes', '1', '-q:v', '2', miniature_path
         ]
-        flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-        subprocess.run(commande, check=True, creationflags=flags,
+        subprocess.run(commande, check=True, creationflags=CREATION_FLAGS,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         img = Image.open(miniature_path)
         img.thumbnail((460, 240))
@@ -297,8 +355,6 @@ def vider_preview():
 # ============================================================================
 # INFORMATIONS SUR LES FICHIERS
 # ============================================================================
-# Extraction et affichage des métadonnées des fichiers (taille, dimensions,
-# durée, format, et pour les vidéos: bitrate et FPS en mode avancé).
 
 def afficher_infos_image(fichier):
     """Affiche les informations du fichier image (taille, dimensions, format)."""
@@ -312,7 +368,7 @@ def afficher_infos_image(fichier):
         w, h = img.size
         ext = os.path.splitext(fichier)[1].upper().replace(".", "")
         label_infos.configure(text=f"Taille : {taille:.1f} {unite}   •   {w}x{h}px   •   {ext}")
-    except:
+    except Exception:
         label_infos.configure(text="Infos indisponibles")
 
 def afficher_infos_video(fichier):
@@ -322,47 +378,34 @@ def afficher_infos_video(fichier):
     En mode avancé: ajoute le bitrate et les FPS extraits via ffmpeg.
     """
     try:
-        # ========== TAILLE DU FICHIER ==========
-        taille = os.path.getsize(fichier) / (1024 * 1024)  # Conversion en mégaoctets
+        taille = os.path.getsize(fichier) / (1024 * 1024)
         ext = os.path.splitext(fichier)[1].upper().replace(".", "")
 
-        # ========== EXTRACTION MÉTADONNÉES AVEC FFMPEG ==========
-        # ffmpeg -i écrit les métadonnées sur stderr, pas stdout
         result = subprocess.run(
-            [ffmpeg_path, '-i', fichier],
+            [FFMPEG_PATH, '-i', fichier],
             stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
-            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            creationflags=CREATION_FLAGS
         )
         output = result.stderr.decode('utf-8', errors='ignore')
 
-        # ========== EXTRACTION DE LA DURÉE ==========
-        # Format typique: "Duration: 00:01:23.45, ..."
         duree = "?"
         for ligne in output.split('\n'):
             if 'Duration:' in ligne:
                 duree = ligne.strip().split('Duration:')[1].split(',')[0].strip()
                 break
 
-        # ========== EXTRACTION DES DIMENSIONS (RÉSOLUTION) ==========
-        # Cherche un motif type "1920x1080" dans la sortie
         dims = "?"
         match = re.search(r'(\d{2,5}x\d{2,5})', output)
         if match:
             dims = match.group(1)
 
-        # ========== EXTRACTION DU BITRATE ==========
-        # Le bitrate peut apparaître sous deux formes dans la sortie ffmpeg:
-        #   1. "bitrate: 4500 kb/s"  (sur une ligne dédiée)
-        #   2. "Video: h264 ..., 4500 kb/s"  (intégré à la ligne de description du stream)
         bitrate = "?"
-        # Méthode 1: Cherche explicitement "bitrate: X kb/s"
         for ligne in output.split('\n'):
             if 'bitrate:' in ligne:
                 match_br = re.search(r'bitrate:\s*(\d+(?:\.\d+)?)\s*kb/s', ligne, re.IGNORECASE)
                 if match_br:
                     bitrate = match_br.group(1)
                     break
-        # Méthode 2 (fallback): Cherche "X kb/s" dans la ligne du flux vidéo
         if bitrate == "?":
             for ligne in output.split('\n'):
                 if 'Stream' in ligne and 'Video:' in ligne:
@@ -371,21 +414,13 @@ def afficher_infos_video(fichier):
                         bitrate = match_br.group(1)
                         break
 
-        # ========== EXTRACTION DES FPS ==========
-        # Cherche "XX fps" ou "XX.XX fps" dans la ligne du flux vidéo
-        fps = "?"
-        for ligne in output.split('\n'):
-            if 'Stream' in ligne and 'Video:' in ligne:
-                match_fps = re.search(r'(\d+(?:\.\d+)?)\s*fps', ligne, re.IGNORECASE)
-                if match_fps:
-                    fps = match_fps.group(1)
-                    break
+        global fps_source, duree_source
+        fps_source = extraire_fps(output)
+        duree_source = extraire_duree(output)
+        fps = f"{fps_source:g}" if fps_source else "?"
 
-        # ========== CONSTRUCTION DE LA CHAÎNE D'INFORMATION ==========
-        # Infos de base (toujours affichées, quel que soit le mode)
         infos_base = f"Taille : {taille:.1f} Mo   •   {dims}px   •   Durée : {duree}   •   {ext}"
 
-        # En mode avancé, on ajoute le bitrate et les FPS
         if mode_avance.get():
             infos_base += f"   •   Bitrate : {bitrate} kb/s   •   FPS : {fps}"
 
@@ -396,8 +431,6 @@ def afficher_infos_video(fichier):
 # ============================================================================
 # OPTIONS DE COMPRESSION
 # ============================================================================
-# Gestion de l'affichage des options selon le mode (simple/avancé)
-# et selon le type de fichier (image/vidéo).
 
 def afficher_options_image():
     """Affiche les options de compression pour les images."""
@@ -420,10 +453,9 @@ def vider_options():
     for widget in frame_options.winfo_children():
         try:
             widget.pack_forget()
-        except:
+        except Exception:
             pass
 
-# --- Options simples (images) ---
 def _options_image_simple():
     """Options simples pour images: un seul slider de qualité."""
     global slider_qualite
@@ -433,11 +465,9 @@ def _options_image_simple():
     slider_qualite.pack(fill="x", padx=40, pady=4)
     lbl = ctk.CTkLabel(frame_options, text="Qualité : 70", text_color=COULEUR_TEXTE)
     lbl.pack()
-    # Met à jour le label quand le slider bouge
     slider_qualite.configure(command=lambda v: lbl.configure(text=f"Qualité : {int(v)}"))
     make_label_editable(lbl, slider_qualite)
 
-# --- Options simples (vidéos) ---
 def _options_video_simple():
     """Options simples pour vidéos: un seul slider de qualité (converti en CRF)."""
     global slider_qualite
@@ -450,7 +480,6 @@ def _options_video_simple():
     slider_qualite.configure(command=lambda v: lbl.configure(text=f"Qualité : {int(v)}"))
     make_label_editable(lbl, slider_qualite)
 
-# --- Options avancées (images) ---
 def _options_image_avance():
     """Options avancées pour images: qualité minimum, résolution, taille cible."""
     global slider_qualite, resolution_var, slider_taille
@@ -464,7 +493,6 @@ def _options_image_avance():
     slider_qualite.configure(command=lambda v: lbl_q.configure(text=f"Qualité minimum : {int(v)}"))
     make_label_editable(lbl_q, slider_qualite)
 
-    # Sélecteur de résolution
     row1 = ctk.CTkFrame(frame_options, fg_color=COULEUR_BG)
     row1.pack(fill="x", padx=40, pady=(8, 0))
     ctk.CTkLabel(row1, text="Résolution", font=("Arial", 12), text_color=COULEUR_TEXTE).pack(side="left")
@@ -474,33 +502,29 @@ def _options_image_avance():
     resolution_var.set("Original")
     resolution_var.pack(side="right")
 
-    # Slider taille cible (en mégaoctets)
     ctk.CTkLabel(frame_options, text="Taille cible (Mo)", font=("Arial", 12), text_color=COULEUR_TEXTE).pack(pady=(8, 0))
-    slider_taille = ctk.CTkSlider(frame_options, from_=1, to=100)
-    slider_taille.set(20)
+    slider_taille = ctk.CTkSlider(frame_options, from_=0.1, to=10)
+    slider_taille.set(2.0)
     slider_taille.pack(fill="x", padx=40, pady=4)
     lbl_t = ctk.CTkLabel(frame_options, text="Taille cible : 2.0 Mo", text_color=COULEUR_TEXTE)
     lbl_t.pack()
-    slider_taille.configure(command=lambda v: lbl_t.configure(text=f"Taille cible : {v/10:.1f} Mo"))
+    # Le label affiche directement la valeur du slider (pas de division)
+    slider_taille.configure(command=lambda v: lbl_t.configure(text=f"Taille cible : {v:.1f} Mo"))
     make_label_editable(lbl_t, slider_taille)
 
-# --- Options avancées (vidéos) ---
 def _options_video_avance():
     """Options avancées pour vidéos: résolution, FPS, bitrate personnalisé avec checkbox."""
-    afficher_options_video_avance_avec_bitrate()
+    afficher_options_video_avance()
 
 # ============================================================================
 # COMPRESSION
 # ============================================================================
-# Logique de compression selon le type de fichier et le mode sélectionné.
-# Les opérations longues sont exécutées en arrière-plan pour ne pas geler l'UI.
 
 def compresser():
     """Démarre la compression du fichier sélectionné."""
     if not fichier_selectionne:
         return
 
-    # Demande où enregistrer le fichier compressé
     sortie = filedialog.asksaveasfilename(
         defaultextension=(".jpg" if type_fichier == "image" else ".mp4"),
         filetypes=(
@@ -511,10 +535,8 @@ def compresser():
     if not sortie:
         return
 
-    # Indique que la compression est en cours
     btn_compresser.configure(state="disabled", text="⏳  Compression en cours...")
 
-    # Lance la compression en arrière-plan selon le type et le mode
     if type_fichier == "image":
         if mode_avance.get():
             executer_en_arriere_plan(lambda: _compresser_image_avance(sortie))
@@ -526,12 +548,10 @@ def compresser():
         else:
             executer_en_arriere_plan(lambda: _compresser_video_simple(sortie))
 
-# --- Compression image simple ---
 def _compresser_image_simple(sortie):
     """Compression d'image avec qualité simple (PIL, format JPEG/WebP)."""
     try:
         img = Image.open(fichier_selectionne)
-        # Convertit en RGB pour JPEG si l'image a une transparence
         if img.mode in ("RGBA", "P") and sortie.lower().endswith(".jpg"):
             img = img.convert("RGB")
         img.save(sortie, quality=int(slider_qualite.get()), optimize=True)
@@ -541,7 +561,6 @@ def _compresser_image_simple(sortie):
     finally:
         fenetre.after(0, lambda: btn_compresser.configure(state="normal", text="✅  Compresser"))
 
-# --- Compression image avancée ---
 def _compresser_image_avance(sortie):
     """Compression d'image avec taille cible et redimensionnement."""
     try:
@@ -549,15 +568,12 @@ def _compresser_image_avance(sortie):
         if img.mode in ("RGBA", "P") and sortie.lower().endswith(".jpg"):
             img = img.convert("RGB")
 
-        # Redimensionne si une résolution spécifique est choisie
         res = resolution_var.get()
         if res != "Original":
             largeur, hauteur = map(int, res.split("x"))
             img = img.resize((largeur, hauteur), Image.LANCZOS)
 
-        # Cherche la qualité optimale pour atteindre la taille cible
-        # On part de la qualité max (95) et on diminue jusqu'à ce que la taille soit atteinte
-        taille_cible_octets = slider_taille.get() * 1024 * 1024  # Conversion Mo → octets
+        taille_cible_octets = slider_taille.get() * 1024 * 1024
         qualite_min = int(slider_qualite.get())
         qualite = 95
         img.save(sortie, quality=qualite, optimize=True)
@@ -572,22 +588,64 @@ def _compresser_image_avance(sortie):
     finally:
         fenetre.after(0, lambda: btn_compresser.configure(state="normal", text="✅  Compresser"))
 
-# --- Compression vidéo simple ---
+def executer_ffmpeg(commande):
+    """Lance ffmpeg en affichant le % et le temps restant sur le bouton de compression.
+
+    Lève RuntimeError (avec le message d'erreur de ffmpeg) si l'encodage échoue.
+    """
+    global _processus_ffmpeg
+    cmd = [commande[0], '-nostdin', '-progress', 'pipe:1', '-nostats',
+           '-loglevel', 'error'] + commande[1:]
+    debut = time.monotonic()
+    duree = duree_source
+    erreurs = []
+
+    def afficher(texte):
+        fenetre.after(0, lambda: btn_compresser.configure(text=texte))
+
+    afficher("⏳  0 %  •  calcul du temps restant…" if duree else "⏳  Compression en cours...")
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, errors="replace", creationflags=CREATION_FLAGS)
+    _processus_ffmpeg = proc
+    try:
+        for ligne in proc.stdout:
+            ligne = ligne.strip()
+            if not ligne:
+                continue
+            if not est_ligne_progression(ligne):
+                erreurs.append(ligne)
+                continue
+            temps = lire_temps_progression(ligne)
+            if temps is None:
+                continue
+            ecoule = time.monotonic() - debut
+            pct, reste = estimer_progression(temps, duree, ecoule)
+            if pct is None:
+                afficher(f"⏳  Compression en cours...  ({formater_temps(ecoule)})")
+            elif reste is None:
+                afficher(f"⏳  {pct:.0f} %  •  calcul du temps restant…")
+            else:
+                afficher(f"⏳  {pct:.0f} %  •  reste {formater_temps(reste)}")
+        proc.wait()
+    finally:
+        _processus_ffmpeg = None
+    if proc.returncode != 0:
+        raise RuntimeError("\n".join(erreurs[-5:]) or f"FFmpeg a échoué (code {proc.returncode}).")
+
 def _compresser_video_simple(sortie):
     """Compression vidéo avec qualité CRF (Constant Rate Factor)."""
     try:
-        # Convertit qualité (10-95) en CRF (23-51)
-        # Plus le CRF est bas, meilleure est la qualité
-        # CRF=0 = sans perte, CRF=51 = qualité très basse
-        valeur_crf = int(51 - (slider_qualite.get() * 0.5))
+        # qualite 95 → CRF ~0 (meilleure qualité)
+        # qualite 10 → CRF ~46 (qualité basse)
+        valeur_crf = qualite_vers_crf(slider_qualite.get())
         commande = [
-            ffmpeg_path, '-y', '-i', fichier_selectionne,
+            FFMPEG_PATH, '-y', '-i', fichier_selectionne,
             '-vcodec', 'libx264', '-crf', str(valeur_crf),
             '-preset', 'fast', '-acodec', 'aac',
             '-pix_fmt', 'yuv420p', sortie
         ]
-        flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-        subprocess.run(commande, check=True, creationflags=flags)
+        executer_ffmpeg(commande)
         finaliser(fichier_selectionne, sortie)
     except FileNotFoundError:
         messagebox.showerror("Erreur", "FFmpeg non trouvé.")
@@ -596,32 +654,31 @@ def _compresser_video_simple(sortie):
     finally:
         fenetre.after(0, lambda: btn_compresser.configure(state="normal", text="✅  Compresser"))
 
-# --- Compression vidéo avancée ---
 def _compresser_video_avance(sortie):
-    """Compression vidéo avec bitrate personnalisé, résolution et FPS."""
+    """Compression vidéo : qualité constante (CRF) ou bitrate moyen, résolution et FPS."""
     try:
         res = resolution_var.get()
         fps = fps_var.get()
-        bitrate = int(slider_bitrate.get())
         
-        commande = [ffmpeg_path, '-y', '-i', fichier_selectionne]
+        commande = [FFMPEG_PATH, '-y', '-i', fichier_selectionne]
 
-        # Redimensionne si nécessaire
         if res != "Original":
             largeur, hauteur = res.split("x")
             commande += ['-vf', f'scale={largeur}:{hauteur}']
 
-        # Utilise le bitrate défini (en kilobits par seconde)
-        commande += ['-vcodec', 'libx264', '-b:v', f'{bitrate}k', '-preset', 'fast']
+        commande += ['-vcodec', 'libx264', '-preset', 'fast']
 
-        # Définit les FPS si nécessaire
+        if mode_encodage.get() == MODE_BITRATE:
+            commande += ['-b:v', f'{int(slider_bitrate.get())}k']
+        else:
+            commande += ['-crf', str(qualite_vers_crf(slider_qualite.get()))]
+
         if fps != "Original":
             commande += ['-r', fps]
 
         commande += ['-acodec', 'aac', '-pix_fmt', 'yuv420p', sortie]
 
-        flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-        subprocess.run(commande, check=True, creationflags=flags)
+        executer_ffmpeg(commande)
         finaliser(fichier_selectionne, sortie)
     except FileNotFoundError:
         messagebox.showerror("Erreur", "FFmpeg non trouvé.")
@@ -646,82 +703,74 @@ def on_toggle_mode():
             afficher_options_image()
         elif type_fichier == "video":
             afficher_options_video()
-            afficher_infos_video(fichier_selectionne)  # Refresh pour inclure/exclure bitrate & FPS
+            afficher_infos_video(fichier_selectionne)
 
 # ============================================================================
 # CRÉATION DE L'INTERFACE GRAPHIQUE
 # ============================================================================
-# Construction de l'interface avec CustomTkinter: fenêtre, boutons, sliders,
-# zones de prévisualisation et d'options. Thème sombre appliqué.
 
-# Configure le thème sombre
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-# Crée la fenêtre principale
 if TKINTERDND2_DISPONIBLE:
     fenetre = TkinterDnD.Tk()
 else:
     fenetre = ctk.CTk()
 
-# Applique les couleurs
 fenetre.configure(bg=COULEUR_BG)
 fenetre.title("L Compressor")
-icon_path = os.path.join(base_path, "logo.ico")
-print("base_path:", base_path)
-print("icon_path:", icon_path)
-print("exists:", os.path.exists(icon_path))
-fenetre.iconbitmap(icon_path)
+
+# Icône de l'application (.ico sous Windows, .png ailleurs)
+try:
+    if platform.system() == "Windows":
+        fenetre.iconbitmap(str(chemin_ressource("assets", "logo.ico")))
+    else:
+        _icone = Image.open(chemin_ressource("assets", "logo.png"))
+        _photo_icone = ImageTk.PhotoImage(_icone)
+        fenetre.iconphoto(True, _photo_icone)
+except Exception:
+    pass  # l'icône n'est pas indispensable
+
 fenetre.geometry("570x750")
 fenetre.minsize(460, 650)
 fenetre.resizable(True, True)
 
-# Conteneur principal (pad interne pour l'espacement)
 main_container = ctk.CTkFrame(fenetre, fg_color=COULEUR_BG)
 main_container.pack(fill="both", expand=True, padx=20, pady=15)
 
-# En-tête avec titre et interrupteur mode avancé
 header = ctk.CTkFrame(main_container, fg_color=COULEUR_BG)
 header.pack(fill="x", pady=(0, 10))
 ctk.CTkLabel(header, text="Local Compressor", font=("Arial", 22, "bold"), text_color=COULEUR_TEXTE).pack(side="left")
 mode_avance = ctk.BooleanVar(value=False)
-# L'interrupteur appelle on_toggle_mode() à chaque changement
 ctk.CTkSwitch(header, text="Mode avancé", variable=mode_avance,
               command=on_toggle_mode).pack(side="right", pady=5)
 
-# Bouton de sélection de fichier
 btn_selection = ctk.CTkButton(main_container, text="📂  Sélectionner un fichier",
               command=selectionner_fichier, height=38,
               fg_color=COULEUR_CADRE, text_color=COULEUR_TEXTE,
               hover_color="#3A3A3A")
 btn_selection.pack(fill="x", pady=(0, 8))
 
-# Zone de prévisualisation (image ou miniature vidéo)
 frame_preview = ctk.CTkFrame(main_container, fg_color=COULEUR_CADRE, corner_radius=8)
 frame_preview.pack(fill="both", expand=True, pady=(0, 4))
 
-# Active le drag & drop si disponible
 if TKINTERDND2_DISPONIBLE:
-    frame_preview.drop_target_register(DND_FILES)
-    frame_preview.dnd_bind('<<Drop>>', on_drop)
+    for _cible in (fenetre, frame_preview):
+        _cible.drop_target_register(DND_FILES)
+        _cible.dnd_bind('<<Drop>>', on_drop)
 
-# Label d'invite initial (sera retiré quand un fichier est chargé)
-label_drop = ctk.CTkLabel(frame_preview, text="Glissez un fichier ici ou cliquez pour sélectionner",
+label_drop = ctk.CTkLabel(frame_preview, text=("Glissez un fichier ici, collez-le (Ctrl+V)\nou cliquez pour sélectionner" if sys.platform != "win32" else "Glissez un fichier ici ou cliquez pour sélectionner"),
                           text_color=COULEUR_TEXTE_GRIS, font=("Arial", 13))
 label_drop.pack(expand=True)
 
-# Label d'informations du fichier (taille, durée, etc.)
 label_infos = ctk.CTkLabel(main_container, text="", font=("Arial", 11), text_color=COULEUR_TEXTE_GRIS)
 label_infos.pack(pady=(2, 4))
 
-# Séparateur horizontal
 ctk.CTkFrame(main_container, height=1, fg_color=COULEUR_CADRE).pack(fill="x", pady=2)
 
-# Zone d'options de compression
 frame_options = ctk.CTkFrame(main_container, fg_color=COULEUR_BG)
 frame_options.pack(fill="x", pady=2)
 
-# Bouton de compression (caché au départ, activé après sélection de fichier)
 btn_compresser = ctk.CTkButton(main_container, text="✅  Compresser",
                                 command=compresser, height=42,
                                 state="disabled",
@@ -729,29 +778,29 @@ btn_compresser = ctk.CTkButton(main_container, text="✅  Compresser",
                                 text_color=COULEUR_TEXTE,
                                 font=("Arial", 14, "bold"))
 
-# Variables pour les options (initialisées à None, créées dynamiquement)
+# Variables pour les options
 slider_qualite = None
 resolution_var = None
 slider_taille = None
 fps_var = None
 slider_bitrate = None
 label_bitrate = None
-bitrate_personnalise = None
-frame_bitrate = None
+mode_encodage = None   # bouton segmenté : qualité constante / bitrate moyen
+MODE_QUALITE = "Qualité constante"
+MODE_BITRATE = "Bitrate moyen"
 
 # ============================================================================
-# BITRATE PERSONNALISÉ (CHECKBOX + SLIDER)
+# OPTIONS VIDÉO AVANCÉES (qualité constante OU bitrate moyen, comme HandBrake)
 # ============================================================================
-# Le bitrate personnalisé pour vidéos est masqué/non masqué via une checkbox.
 
-def afficher_options_video_avance_avec_bitrate():
+def afficher_options_video_avance():
     """
-    Options avancées pour vidéos AVEC le choix du bitrate personnalisé.
-    Inclut: sélecteur résolution, sélecteur FPS, checkbox bitrate, slider bitrate.
+    Options avancées pour vidéos : résolution, FPS, puis le choix du mode d'encodage.
+    Les deux sliders (qualité et bitrate) restent toujours visibles ; celui du mode
+    non choisi est grisé.
     """
-    global resolution_var, fps_var, slider_bitrate, label_bitrate, frame_bitrate, bitrate_personnalise
+    global resolution_var, fps_var, slider_qualite, slider_bitrate, mode_encodage
 
-    # ===== SÉLECTEUR DE RÉSOLUTION =====
     row1 = ctk.CTkFrame(frame_options, fg_color=COULEUR_BG)
     row1.pack(fill="x", padx=40, pady=(12, 0))
     ctk.CTkLabel(row1, text="Résolution", font=("Arial", 12), text_color=COULEUR_TEXTE).pack(side="left")
@@ -761,52 +810,53 @@ def afficher_options_video_avance_avec_bitrate():
     resolution_var.set("Original")
     resolution_var.pack(side="right")
 
-    # ===== SÉLECTEUR FPS =====
     row2 = ctk.CTkFrame(frame_options, fg_color=COULEUR_BG)
     row2.pack(fill="x", padx=40, pady=(8, 0))
     ctk.CTkLabel(row2, text="FPS", font=("Arial", 12), text_color=COULEUR_TEXTE).pack(side="left")
-    fps_var = ctk.CTkOptionMenu(row2, values=["Original", "60", "30", "24"], width=160,
+    fps_var = ctk.CTkOptionMenu(row2, values=choix_fps(fps_source), width=160,
         fg_color=COULEUR_CADRE, text_color=COULEUR_TEXTE)
     fps_var.set("Original")
     fps_var.pack(side="right")
 
-    # ===== CHECKBOX BITRATE PERSONNALISÉ =====
-    row3 = ctk.CTkFrame(frame_options, fg_color=COULEUR_BG)
-    row3.pack(fill="x", padx=40, pady=(12, 0))
-    bitrate_personnalise = ctk.BooleanVar(value=False)
-    ctk.CTkCheckBox(row3, text="Bitrate personnalisé", variable=bitrate_personnalise,
-                   text_color=COULEUR_TEXTE, fg_color=COULEUR_CADRE).pack(side="left")
-    
-    # Frame pour le slider bitrate (caché au départ, affiché si checkbox cochée)
-    frame_bitrate = ctk.CTkFrame(frame_options, fg_color=COULEUR_BG)
-    
-    def toggle_bitrate_slider():
-        """Affiche ou cache le slider de bitrate selon l'état de la checkbox."""
-        if bitrate_personnalise.get():
-            frame_bitrate.pack(fill="x", pady=(4, 0))
-        else:
-            frame_bitrate.pack_forget()
-    
-    ctk.CTkLabel(frame_bitrate, text="Bitrate vidéo (kbps)", font=("Arial", 12), text_color=COULEUR_TEXTE).pack(pady=(12, 0))
-    slider_bitrate = ctk.CTkSlider(frame_bitrate, from_=250, to=8000)
+    # --- Mode d'encodage
+    mode_encodage = ctk.CTkSegmentedButton(frame_options, values=[MODE_QUALITE, MODE_BITRATE])
+    mode_encodage.pack(fill="x", padx=40, pady=(14, 0))
+
+    # --- Slider de qualité (toujours visible) : 52 ≈ CRF 23, le réglage par défaut
+    slider_qualite = ctk.CTkSlider(frame_options, from_=10, to=95)
+    slider_qualite.set(52)
+    slider_qualite.pack(fill="x", padx=40, pady=(10, 0))
+    label_qualite = ctk.CTkLabel(frame_options, text="", text_color=COULEUR_TEXTE)
+    label_qualite.pack()
+    slider_qualite.configure(command=lambda v: label_qualite.configure(
+        text=f"Qualité : {int(v)}   (CRF {qualite_vers_crf(v)})"))
+    label_qualite.configure(text=f"Qualité : 52   (CRF {qualite_vers_crf(52)})")
+    make_label_editable(label_qualite, slider_qualite)
+
+    # --- Slider de bitrate (toujours visible)
+    slider_bitrate = ctk.CTkSlider(frame_options, from_=250, to=8000)
     slider_bitrate.set(2000)
-    slider_bitrate.pack(fill="x", padx=40, pady=4)
-    label_bitrate = ctk.CTkLabel(frame_bitrate, text="Bitrate : 2000 kbps", text_color=COULEUR_TEXTE)
+    slider_bitrate.pack(fill="x", padx=40, pady=(10, 0))
+    label_bitrate = ctk.CTkLabel(frame_options, text="Bitrate : 2000 kbps", text_color=COULEUR_TEXTE)
     label_bitrate.pack()
     slider_bitrate.configure(command=lambda v: label_bitrate.configure(text=f"Bitrate : {int(v)} kbps"))
     make_label_editable(label_bitrate, slider_bitrate)
-    
-    # Callback: quand la valeur de la checkbox change, on affiche/masque le slider
-    bitrate_personnalise.trace("w", lambda *args: toggle_bitrate_slider())
-    
-    # Ne pas afficher le slider au départ (checkbox décochée par défaut)
-    frame_bitrate.pack_forget()
+
+    def appliquer_mode(valeur):
+        """Grise le slider qui n'est pas utilisé par le mode choisi."""
+        actif_qualite = (valeur == MODE_QUALITE)
+        for slider, label, actif in ((slider_qualite, label_qualite, actif_qualite),
+                                     (slider_bitrate, label_bitrate, not actif_qualite)):
+            slider.configure(state="normal" if actif else "disabled")
+            label.configure(text_color=COULEUR_TEXTE if actif else COULEUR_TEXTE_GRIS)
+
+    mode_encodage.configure(command=appliquer_mode)
+    mode_encodage.set(MODE_QUALITE)
+    appliquer_mode(MODE_QUALITE)
 
 # ============================================================================
 # ÉDITION PAR DOUBLE-CLIC
 # ============================================================================
-# Permet de modifier les valeurs des sliders en double-cliquant sur leur label
-# (utilitaire pour un contrôle précis sans utiliser la souris).
 
 def make_label_editable(label_widget, slider_widget):
     """
@@ -814,8 +864,9 @@ def make_label_editable(label_widget, slider_widget):
     Ouvre une boîte de dialogue pour entrer la nouvelle valeur.
     """
     def on_label_click(event=None):
+        if str(slider_widget.cget("state")) == "disabled":
+            return   # slider grisé (mode d'encodage non actif)
         try:
-            # Demande une nouvelle valeur à l'utilisateur
             from tkinter import simpledialog
             nouvelle_valeur = simpledialog.askfloat(
                 "Éditer valeur",
@@ -823,12 +874,14 @@ def make_label_editable(label_widget, slider_widget):
             )
             
             if nouvelle_valeur is not None:
-                # Valide que la valeur est dans la plage autorisée
                 val_min = float(slider_widget.cget('from_'))
                 val_max = float(slider_widget.cget('to'))
                 
                 if val_min <= nouvelle_valeur <= val_max:
                     slider_widget.set(nouvelle_valeur)
+                    commande = slider_widget.cget("command")
+                    if commande:
+                        commande(nouvelle_valeur)   # met à jour le texte à côté du slider
                 else:
                     messagebox.showerror("Erreur", f"Veuillez entrer une valeur entre {val_min} et {val_max}")
         except Exception as e:
@@ -840,5 +893,27 @@ def make_label_editable(label_widget, slider_widget):
 # ============================================================================
 # LANCEMENT DE L'APPLICATION
 # ============================================================================
+
+def fermer_application():
+    """Arrête ffmpeg s'il tourne encore, puis ferme la fenêtre."""
+    if _processus_ffmpeg is not None:
+        try:
+            _processus_ffmpeg.terminate()
+        except Exception:
+            pass
+    fenetre.destroy()
+
+fenetre.protocol("WM_DELETE_WINDOW", fermer_application)
+fenetre.bind("<Control-v>", coller_fichier)
+
+if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
+    fenetre.after(200, lambda: traiter_fichier(sys.argv[1]))
+
+if not FFMPEG_DISPONIBLE:
+    fenetre.after(300, lambda: messagebox.showwarning(
+        "FFmpeg introuvable",
+        "FFmpeg n'a pas été trouvé : la compression vidéo ne fonctionnera pas.\n\n"
+        "Linux : installez le paquet « ffmpeg » (ex. sudo pacman -S ffmpeg).\n"
+        "Windows : placez ffmpeg.exe dans ffmpeg/windows/ ou ajoutez-le au PATH."))
 
 fenetre.mainloop()

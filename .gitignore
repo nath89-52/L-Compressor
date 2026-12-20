@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 build/
 dist/
 __pycache__/
@@ -5,3 +6,19 @@ ffmpeg.exe
 ffmpeg/
 *.pyc
 config.json
+=======
+__pycache__/
+*.pyc
+build/
+dist/
+venv/
+.venv/
+config.json
+_miniature_temp.jpg
+
+# Fichiers Windows volumineux : à télécharger / copier en local, jamais commités
+ffmpeg/windows/*.exe
+vlc/*
+!vlc/.gitkeep
+ffmpeg.exe
+>>>>>>> ee10c3a (Initial Linux version)
