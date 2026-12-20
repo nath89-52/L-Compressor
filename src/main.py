@@ -74,6 +74,7 @@ COULEUR_BG = "#1A1A1B"
 COULEUR_CADRE = "#2B2B2B"
 COULEUR_TEXTE = "#FFFFFF"
 COULEUR_TEXTE_GRIS = "#AAAAAA"
+COULEUR_TEXTE_COMPRESSION = "#FFFFFF"
 
 FFMPEG_PATH = trouver_ffmpeg() or "ffmpeg"   # "ffmpeg" -> erreur claire si absent
 FFMPEG_DISPONIBLE = trouver_ffmpeg() is not None
@@ -112,6 +113,7 @@ type_fichier = None
 fps_source = None   # FPS de la vidéo sélectionnée (None = inconnu / image)
 duree_source = None # durée de la vidéo sélectionnée en secondes (None = inconnue / image)
 _processus_ffmpeg = None   # processus ffmpeg en cours (pour le fermer avec la fenêtre)
+_compression_en_cours = False   # empêche les clics répétés pendant la compression
 
 # ============================================================================
 # TRAITEMENT DES FICHIERS
@@ -522,6 +524,9 @@ def _options_video_avance():
 
 def compresser():
     """Démarre la compression du fichier sélectionné."""
+    global _compression_en_cours
+    if _compression_en_cours:
+        return
     if not fichier_selectionne:
         return
 
@@ -535,7 +540,8 @@ def compresser():
     if not sortie:
         return
 
-    btn_compresser.configure(state="disabled", text="⏳  Compression en cours...")
+    btn_compresser.configure(state="normal", text="⏳  Compression en cours...", text_color=COULEUR_TEXTE_COMPRESSION)
+    _compression_en_cours = True
 
     if type_fichier == "image":
         if mode_avance.get():
@@ -559,7 +565,8 @@ def _compresser_image_simple(sortie):
     except Exception as e:
         messagebox.showerror("Erreur", str(e))
     finally:
-        fenetre.after(0, lambda: btn_compresser.configure(state="normal", text="✅  Compresser"))
+        _compression_en_cours = False
+        fenetre.after(0, lambda: btn_compresser.configure(state="normal", text="✅  Compresser", text_color=COULEUR_TEXTE))
 
 def _compresser_image_avance(sortie):
     """Compression d'image avec taille cible et redimensionnement."""
@@ -586,7 +593,8 @@ def _compresser_image_avance(sortie):
     except Exception as e:
         messagebox.showerror("Erreur", str(e))
     finally:
-        fenetre.after(0, lambda: btn_compresser.configure(state="normal", text="✅  Compresser"))
+        _compression_en_cours = False
+        fenetre.after(0, lambda: btn_compresser.configure(state="normal", text="✅  Compresser", text_color=COULEUR_TEXTE))
 
 def executer_ffmpeg(commande):
     """Lance ffmpeg en affichant le % et le temps restant sur le bouton de compression.
@@ -601,7 +609,7 @@ def executer_ffmpeg(commande):
     erreurs = []
 
     def afficher(texte):
-        fenetre.after(0, lambda: btn_compresser.configure(text=texte))
+        fenetre.after(0, lambda: btn_compresser.configure(text=texte, text_color=COULEUR_TEXTE_COMPRESSION))
 
     afficher("⏳  0 %  •  calcul du temps restant…" if duree else "⏳  Compression en cours...")
 
@@ -652,7 +660,8 @@ def _compresser_video_simple(sortie):
     except Exception as e:
         messagebox.showerror("Erreur", str(e))
     finally:
-        fenetre.after(0, lambda: btn_compresser.configure(state="normal", text="✅  Compresser"))
+        _compression_en_cours = False
+        fenetre.after(0, lambda: btn_compresser.configure(state="normal", text="✅  Compresser", text_color=COULEUR_TEXTE))
 
 def _compresser_video_avance(sortie):
     """Compression vidéo : qualité constante (CRF) ou bitrate moyen, résolution et FPS."""
@@ -685,7 +694,8 @@ def _compresser_video_avance(sortie):
     except Exception as e:
         messagebox.showerror("Erreur", str(e))
     finally:
-        fenetre.after(0, lambda: btn_compresser.configure(state="normal", text="✅  Compresser"))
+        _compression_en_cours = False
+        fenetre.after(0, lambda: btn_compresser.configure(state="normal", text="✅  Compresser", text_color=COULEUR_TEXTE))
 
 def finaliser(avant, apres):
     """Affiche un message de confirmation avec les tailles avant/après compression."""
@@ -776,7 +786,7 @@ btn_compresser = ctk.CTkButton(main_container, text="✅  Compresser",
                                 state="disabled",
                                 fg_color="#27ae60", hover_color="#1e8449",
                                 text_color=COULEUR_TEXTE,
-                                font=("Arial", 14, "bold"))
+                                font=("Arial", 15, "bold"))
 
 # Variables pour les options
 slider_qualite = None
